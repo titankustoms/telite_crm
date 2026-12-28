@@ -128,12 +128,13 @@ def listing(
 
 @router.get("/attendance/status")
 def status(request: Request, db=Depends(attendance)):
-    branch, shift, day, start, end = schedule(db, request.state.user)
     current = one(
         db,
         "SELECT * FROM app.attendance WHERE tenant_id=app.current_tenant() AND user_id=:uid AND punch_out IS NULL",
         uid=request.state.user["id"],
     )
+    branch, shift, day, start, end = schedule(db, request.state.user, open_attendance=current)
+    mode = current["work_mode"] if current else request.state.user["work_mode"]
     return {
         "open": public(current) if current else None,
         "shift_date": day,
@@ -142,8 +143,9 @@ def status(request: Request, db=Depends(attendance)):
         "grace_minutes": shift["grace_minutes"],
         "scheduled_workday": day.isoweekday() in shift["weekdays"],
         "require_attendance_photo": request.state.user["require_attendance_photo"],
-        "work_mode": request.state.user["work_mode"],
+        "work_mode": mode,
         "branch": branch["name"],
+        "office_fence": {k: float(branch[k]) for k in ("lat", "lng", "radius_m")} if mode == "OFFICE" else None,
     }
 
 

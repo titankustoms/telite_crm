@@ -222,6 +222,15 @@ export async function logout(mode: Mode) {
     }
   }
 }
+export class ApiError extends Error {
+  constructor(
+    public readonly code: string,
+    message: string,
+  ) {
+    super(message);
+    this.name = "ApiError";
+  }
+}
 export async function call(
   path: string,
   options: RequestInit = {},
@@ -310,7 +319,7 @@ export async function call(
         "Address search is unavailable. Place the pin or enter coordinates instead.",
       QUOTA_BELOW_CURRENT_USAGE: "The new limit is below current usage.",
     };
-    throw new Error(messages[code] || code.replaceAll("_", " "));
+    throw new ApiError(code, messages[code] || code.replaceAll("_", " "));
   }
   return body;
 }

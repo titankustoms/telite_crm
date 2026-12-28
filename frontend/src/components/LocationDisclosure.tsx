@@ -1,44 +1,127 @@
-import { freshPosition, installationId, platform } from "../native/runtime";
-import { useRef, useState } from "react";
+import {
+  freshPosition,
+  installationId,
+  platform,
+  checkPosition,
+  checkFence,
+  LocationError,
+  locationCancelled,
+  type LocateOptions,
+  type WorkLocation,
+} from "../native/runtime";
+import { useEffect, useRef, useState } from "react";
 import { post } from "../features/client";
+type Acquisition = {
+  resolve: (value: WorkLocation) => void;
+  reject: (error: Error) => void;
+  controller: AbortController;
+  options: LocateOptions;
+  started: boolean;
+  detach: () => void;
+};
 export function useLocation() {
   const [visible, setVisible] = useState(false);
+  const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState(
     "Location requested only for work actions",
   );
-  const pending = useRef<{
-    resolve: (v: any) => void;
-    reject: (e: Error) => void;
-  } | null>(null);
-  const locate = () =>
-    new Promise<any>((resolve, reject) => {
-      pending.current = { resolve, reject };
+  const pending = useRef<Acquisition | null>(null);
+  const mounted = useRef(true);
+  function finish(request: Acquisition, error?: Error, value?: WorkLocation) {
+    if (pending.current !== request) return;
+    pending.current = null;
+    request.detach();
+    if (error) request.controller.abort();
+    if (mounted.current) {
+      setVisible(false);
+      setBusy(false);
+      setMessage(error ? error.message : "GPS fix captured for this action");
+    }
+    if (error) request.reject(error);
+    else request.resolve(value!);
+  }
+  function cancel() {
+    if (pending.current) finish(pending.current, locationCancelled());
+  }
+  useEffect(() => {
+    mounted.current = true;
+    const hide = () => {
+      if (document.hidden) cancel();
+    };
+    document.addEventListener("visibilitychange", hide);
+    return () => {
+      mounted.current = false;
+      document.removeEventListener("visibilitychange", hide);
+      cancel();
+    };
+  }, []);
+  function locate(options: LocateOptions = {}): Promise<WorkLocation> {
+    if (!mounted.current || options.signal?.aborted || document.hidden) {
+      const error = locationCancelled();
+      if (mounted.current) setMessage(error.message);
+      return Promise.reject(error);
+    }
+    if (pending.current) {
+      const error = new LocationError(
+        "busy",
+        "A location request is already in progress. Finish or cancel it before retrying.",
+      );
+      setMessage(error.message);
+      return Promise.reject(error);
+    }
+    return new Promise((resolve, reject) => {
+      const request: Acquisition = {
+        resolve,
+        reject,
+        controller: new AbortController(),
+        options,
+        started: false,
+        detach: () => {},
+      };
+      const abort = () => finish(request, locationCancelled());
+      options.signal?.addEventListener("abort", abort, { once: true });
+      request.detach = () =>
+        options.signal?.removeEventListener("abort", abort);
+      pending.current = request;
+      setMessage("Waiting for foreground location consent");
       setVisible(true);
     });
+  }
   async function agree() {
+    const request = pending.current;
+    if (!request || request.started) return;
+    request.started = true; // Synchronous guard also covers rapid duplicate clicks.
+    setBusy(true);
+    setMessage("Recording location consent…");
     try {
       await post("/me/location-consent", {
         granted: true,
         policy_version: "foreground-2026-11",
       });
-      setVisible(false);
-      setMessage("Getting a fresh GPS fix…");
-      const position = await freshPosition();
-      setMessage("GPS fix captured for this action");
-      pending.current?.resolve({
+      if (pending.current !== request) return;
+      const installation = await installationId();
+      if (pending.current !== request) return;
+      setMessage("Getting a fresh GPS fix (up to three attempts)…");
+      const position = await freshPosition(request.controller.signal);
+      if (pending.current !== request) return;
+      checkPosition(position);
+      checkFence(position, request.options.fence);
+      finish(request, undefined, {
         client_event_id: crypto.randomUUID(),
         lat: position.coords.latitude,
         lng: position.coords.longitude,
         accuracy_meters: position.coords.accuracy,
         captured_at: new Date(position.timestamp).toISOString(),
-        installation_id: await installationId(),
+        installation_id: installation,
         platform,
       });
-      pending.current = null;
-    } catch (e) {
-      setVisible(false);
-      pending.current?.reject(e as Error);
-      pending.current = null;
+    } catch (error) {
+      finish(
+        request,
+        error instanceof Error
+          ? error
+          : new Error("Location failed. Retry GPS."),
+      );
     }
   }
   const modal = visible ? (
@@ -61,21 +144,37 @@ export function useLocation() {
           remain available. Contact your administrator for a reviewed attendance
           or service exception.
         </p>
-        <button onClick={() => void agree()}>Agree and continue</button>
+        {busy && <p role="status">{message}</p>}
+        <button disabled={busy} onClick={() => void agree()}>
+          Agree and continue
+        </button>
         <button
           className="secondary"
           onClick={() => {
-            setVisible(false);
-            pending.current?.reject(
-              new Error("Location declined. Other features remain available."),
-            );
-            pending.current = null;
+            if (pending.current)
+              finish(
+                pending.current,
+                busy
+                  ? locationCancelled()
+                  : new LocationError(
+                      "cancelled",
+                      "Location declined. Other features remain available.",
+                    ),
+              );
           }}
         >
-          Not now
+          {busy ? "Cancel location request" : "Not now"}
         </button>
       </section>
     </div>
   ) : null;
-  return { locate, modal, message };
+  return {
+    locate,
+    cancel,
+    modal,
+    message,
+    reportError: (message: string) => {
+      if (mounted.current) setMessage(message);
+    },
+  };
 }
