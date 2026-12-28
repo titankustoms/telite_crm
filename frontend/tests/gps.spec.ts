@@ -6,10 +6,10 @@ async function mount(page: Page, attendance = false) {
   await page.evaluate(async (attendance) => {
     const w = window as any;
     const load = (path: string) => import(/* @vite-ignore */ path);
-    const React = await load("/node_modules/.vite/deps/react.js");
-    const { createRoot } = await load(
-      "/node_modules/.vite/deps/react-dom_client.js",
-    );
+    const React = (await load("/node_modules/.vite/deps/react.js")).default;
+    const { createRoot } = (
+      await load("/node_modules/.vite/deps/react-dom_client.js")
+    ).default;
     const { useLocation } = await load(
       "/src/components/LocationDisclosure.tsx",
     );
@@ -212,7 +212,7 @@ test("concurrent disclosure, duplicate Agree and cancellation settle safely", as
     .click();
   const fix = await page.evaluate(() => (window as any).third);
   expect(fix.accuracy_meters).toBe(5);
-  expect(fix).not.toHaveProperty("is_mock");
+  expect(fix).not.toHaveProperty("mock_signal");
 });
 test("unmount settles pending consent and never starts GPS afterwards", async ({
   page,
