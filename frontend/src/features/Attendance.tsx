@@ -1,5 +1,15 @@
-import { useEffect, useState } from "react";
-import { useSelfie } from "../enterprise/Evidence";
+import { useEffect, useRef, useState } from "react";
+import { ApiError } from "../api";
+import {
+  checkPosition,
+  checkFence,
+  positionOf,
+  locationCancelled,
+  LocationError,
+  type LocateOptions,
+  type WorkLocation,
+} from "../native/runtime";
+import { useSelfie, type Photo } from "../enterprise/Evidence";
 import {
   uploadEvidence,
   EvidenceDisclosure,
@@ -13,10 +23,12 @@ export function Attendance({
   profile,
   run,
   locate,
+  onLocationError,
 }: {
   profile: any;
   run: (fn: () => Promise<void>) => Promise<void>;
-  locate: () => Promise<any>;
+  locate: (options?: LocateOptions) => Promise<WorkLocation>;
+  onLocationError?: (message: string) => void;
 }) {
   const selfie = useSelfie();
   const { config } = useEnterprise();
@@ -38,6 +50,153 @@ export function Attendance({
   useEffect(() => {
     void run(load);
   }, [offset]);
+  const draft = useRef<{
+    key: string;
+    photo?: Photo;
+    mediaId?: string;
+    location?: WorkLocation;
+  } | null>(null);
+  const punching = useRef<AbortController | null>(null);
+  const [retryStep, setRetryStep] = useState<"selfie" | "gps" | null>(null);
+  useEffect(
+    () => () => {
+      punching.current?.abort();
+      draft.current = null;
+    },
+    [],
+  );
+  async function punch() {
+    if (punching.current) return;
+    const controller = new AbortController();
+    punching.current = controller;
+    const active = () => {
+      if (controller.signal.aborted) throw locationCancelled();
+    };
+    try {
+      const current = await get("/attendance/status");
+      active();
+      setStatus(current);
+      const key = `${profile.tenant.id}:${profile.user.id}:${current.open?.id || "in:" + current.shift_date}`;
+      if (draft.current?.key !== key) draft.current = { key };
+      const evidence = draft.current;
+      const photoRequired = current.require_attendance_photo || includePhoto;
+      const checkPhoto = () => {
+        if (
+          photoRequired &&
+          (!evidence.photo ||
+            !Number.isFinite(Date.parse(evidence.photo.captured_at)) ||
+            Math.abs(Date.now() - Date.parse(evidence.photo.captured_at)) >
+              180000)
+        ) {
+          evidence.photo = undefined;
+          evidence.mediaId = undefined;
+          evidence.location = undefined;
+          setRetryStep("selfie");
+          throw Error(
+            "The selfie expired (180-second limit). Recapture the selfie; attendance has not been submitted.",
+          );
+        }
+      };
+      if (photoRequired) {
+        if (!evidence.photo) {
+          evidence.photo = await selfie.capture();
+          active();
+          evidence.location = undefined;
+        }
+        checkPhoto();
+        if (!evidence.mediaId) {
+          evidence.mediaId = await uploadEvidence(
+            current.open ? "ATTENDANCE_OUT" : "ATTENDANCE_IN",
+            evidence.photo!.image,
+            evidence.photo!.captured_at,
+          );
+          active();
+        }
+        checkPhoto();
+      } else {
+        evidence.photo = undefined;
+        evidence.mediaId = undefined;
+      }
+      // An explicit retry keeps uploaded evidence but acquires a final fresh fix.
+      evidence.location = undefined;
+      setRetryStep("gps");
+      evidence.location = await locate({
+        signal: controller.signal,
+        fence: current.office_fence,
+      });
+      active();
+      checkPhoto();
+      checkPosition(positionOf(evidence.location));
+      checkFence(positionOf(evidence.location), current.office_fence);
+      const body = {
+        location: evidence.location,
+        selfie_media_id: evidence.mediaId || null,
+      };
+      if (current.open)
+        await post(
+          `/attendance/${current.open.id}/punch-out`,
+          body,
+          current.open.version,
+        );
+      else
+        await post("/attendance/punch-in", {
+          ...body,
+          work_mode: current.work_mode,
+        });
+      active();
+      draft.current = null;
+      setRetryStep(null);
+      await load();
+    } catch (error) {
+      active();
+      if (error instanceof ApiError && error.code === "FRESH_SELFIE_REQUIRED") {
+        if (draft.current) {
+          draft.current.photo = undefined;
+          draft.current.mediaId = undefined;
+        }
+        setRetryStep("selfie");
+        error = Error(
+          "The server requires a fresh selfie. Check automatic device time and recapture the selfie; attendance was not submitted.",
+        );
+      }
+      if (
+        error instanceof ApiError &&
+        error.code === "FRESH_ACCURATE_LOCATION_REQUIRED"
+      ) {
+        error = new LocationError(
+          "stale_fix",
+          "The server rejected the GPS freshness. Check automatic device time and retry GPS; your uploaded selfie is kept while fresh.",
+        );
+        setRetryStep("gps");
+      }
+      if (error instanceof ApiError && error.code === "OUTSIDE_GEOFENCE") {
+        // A changed office pin can make the last status stale. Re-read the
+        // authoritative fence for feedback, never override the server rejection.
+        const fix = draft.current?.location;
+        try {
+          const latest = await get("/attendance/status");
+          active();
+          setStatus(latest);
+          if (fix) checkFence(positionOf(fix), latest.office_fence);
+        } catch (fenceError) {
+          active();
+          if (fenceError instanceof LocationError) error = fenceError;
+        }
+        if (error instanceof ApiError)
+          error = new LocationError(
+            "outside_fence",
+            "The server rejected the office fence. Refresh attendance and ask your administrator to review the pin before retrying GPS.",
+          );
+        setRetryStep("gps");
+      }
+      if (error instanceof LocationError && error.code === "cancelled")
+        setRetryStep(null);
+      if (error instanceof Error) onLocationError?.(error.message);
+      throw error;
+    } finally {
+      if (punching.current === controller) punching.current = null;
+    }
+  }
   return (
     <>
       <section className="panel form-panel">
@@ -78,39 +237,19 @@ export function Attendance({
           </label>
         )}
         <div className="actions">
-          <button
-            disabled={!status}
-            onClick={() =>
-              void run(async () => {
-                const photo =
-                  status.require_attendance_photo || includePhoto
-                    ? await selfie.capture()
-                    : null;
-                const location = await locate();
-                const selfie_media_id = photo
-                  ? await uploadEvidence(
-                      status.open ? "ATTENDANCE_OUT" : "ATTENDANCE_IN",
-                      photo.image,
-                      photo.captured_at,
-                    )
-                  : null;
-                if (status.open)
-                  await post(
-                    `/attendance/${status.open.id}/punch-out`,
-                    { location, selfie_media_id },
-                    status.open.version,
-                  );
-                else
-                  await post("/attendance/punch-in", {
-                    location,
-                    selfie_media_id,
-                    work_mode: status.work_mode,
-                  });
-                await load();
-              })
-            }
-          >
-            {status?.open ? "Punch out" : "Punch in"}
+          <button disabled={!status} onClick={() => void run(punch)}>
+            {retryStep === "selfie"
+              ? "Recapture selfie and "
+              : retryStep === "gps"
+                ? "Retry GPS and "
+                : ""}
+            {retryStep
+              ? status?.open
+                ? "punch out"
+                : "punch in"
+              : status?.open
+                ? "Punch out"
+                : "Punch in"}
           </button>
         </div>
       </section>

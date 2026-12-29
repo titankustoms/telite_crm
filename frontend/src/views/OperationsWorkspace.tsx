@@ -30,7 +30,7 @@ export function OperationsWorkspace({ profile, onAdmin, onLogout }: any) {
     [error, setError] = useState(""),
     [alerts, setAlerts] = useState<any[]>([]),
     [shift, setShift] = useState<any>(null);
-  const { locate, modal, message } = useLocation();
+  const { locate, modal, message, reportError } = useLocation();
   useEffect(
     () => () => {
       void stopReminders().catch(() => {});
@@ -158,7 +158,10 @@ export function OperationsWorkspace({ profile, onAdmin, onLogout }: any) {
           {tab === "Setup" && admin && <Setup {...{ run }} />}
           {tab === "Attendance" &&
             (profile.features.attendance_gps ? (
-              <Attendance {...{ profile, run, locate }} />
+              <Attendance
+                {...{ profile, run, locate }}
+                onLocationError={reportError}
+              />
             ) : (
               <p>Attendance is disabled for your company.</p>
             ))}

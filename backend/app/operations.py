@@ -230,9 +230,25 @@ def schedule_on_date(db, user, day, configuration=None):
     return branch, shift, day, start, end
 
 
-def schedule(db, user, clock=None):
+def schedule(db, user, clock=None, *, open_attendance=None):
     clock = clock or now()
     branch = record(db, "branches", user["branch_id"])
+    # Status may prefer an existing punch snapshot; new punches and reminder
+    # scheduling deliberately retain their normal date/roster resolution.
+    if open_attendance is not None:
+        shift = dict(record(db, "shifts", open_attendance["shift_id"]))
+        shift.update(
+            grace_minutes=open_attendance["grace_minutes"],
+            break_minutes=open_attendance["break_minutes"],
+            weekdays=[open_attendance["shift_date"].isoweekday()],
+        )
+        return (
+            {**branch, **open_attendance["branch_snapshot"]},
+            shift,
+            open_attendance["shift_date"],
+            open_attendance["scheduled_start"],
+            open_attendance["scheduled_end"],
+        )
     day = clock.astimezone(ZoneInfo(branch["timezone"])).date()
     previous = schedule_on_date(db, user, day - timedelta(days=1))
     if previous[1] and previous[1]["end_day_offset"] and previous[3] <= clock < previous[4]:
